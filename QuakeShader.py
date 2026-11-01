@@ -88,6 +88,15 @@ class vanilla_shader_stage:
             "detail": stage.setDetail,
             "depthfunc": stage.setDepthFunc,
         }
+        # SoF2/JKA surface sprite parameters (grass/foliage tufts rendered by the engine on the
+        # surface, not textures of the surface itself): parsed as no-ops, kept in the stage dict.
+        for ss_key in ("ssfademax", "ssfadescale", "ssvariance", "sswind", "sswindidle",
+                       "sshangdown", "ssfaceup", "ssvertskew", "ssfxduration", "ssfxgrow",
+                       "ssfxalpharange", "ssfxweather", "ssfadedist"):
+            stage.stage_functions[ss_key] = stage.setSurfaceSpriteParam
+
+    def setSurfaceSpriteParam(stage, value):
+        pass
 
     def setDiffuse(stage, diffuse):
         stage_diffuse = diffuse.split()[0]
@@ -1585,7 +1594,8 @@ class quake_shader:
                 return
             color = ags[:3]
             depth = ags[3]
-
+            if isinstance(depth, str):
+                depth = depth.strip().removesuffix("s").strip()
         try:
             color = QuakeLight.SRGBToLinear(
                 (float(color[0]), float(color[1]), float(color[2]))
@@ -1815,8 +1825,12 @@ def build_quake_shaders(VFS, import_settings, object_list):
                     
                     # Check transparency and mapped texture in separate loops
                     # so a break in one doesn't skip the other.
+                    # Surface sprite stages (engine-rendered grass tufts, alphaFunc GE192) and the
+                    # vertex-alpha terrain layer do not make the surface itself transparent.
                     if len(stages) > 0:
                         for stage in stages:
+                            if "surfacesprites" in stage or stage.get("alphagen", "").strip() == "vertex":
+                                continue
                             if "blendfunc" in stage:
                                 blendfunc_value = stage["blendfunc"]
                                 if isinstance(blendfunc_value, str) and "src_alpha" in blendfunc_value:
@@ -1827,11 +1841,18 @@ def build_quake_shaders(VFS, import_settings, object_list):
                                 break
 
                         for stage in stages:
-                            if "map" in stage:
+                            if "map" in stage and "surfacesprites" not in stage:
                                 map_value = stage["map"]
                                 if isinstance(map_value, str) and "$whiteimage" not in map_value and "$lightmap" not in map_value:
                                     obj["mapped_texture" + suffix] = map_value.split()[0]
                                     break
+
+                        # q3map2 terrain metashader (textures/metashader/*_AtoB): second textured
+                        # layer blended over the base by vertex alpha (alphaGen vertex + src_alpha blend).
+                        # Unity (SoF2/Surface _VERTEXBLEND_ON) lerps base -> blend by vertex color alpha.
+                        _write_vertex_blend_props(obj, suffix, stages)
+                        _write_terrain_props(obj, suffix, shader, attributes, stages)
+                        _write_surface_sprite_props(obj, suffix, stages)
             
             # polygon offset to vertex group
             if "polygonoffset" in attributes or has_external_lm:
@@ -1873,6 +1894,121 @@ def build_quake_shaders(VFS, import_settings, object_list):
             modifier.name = "polygonOffset"
 
     return
+
+
+def _is_textured_stage(stage):
+    map_value = stage.get("map")
+    return isinstance(map_value, str) and not map_value.startswith("$") and "surfacesprites" not in stage
+
+
+def _tc_scale_of(stage):
+    tcmod = stage.get("tcmod", "")
+    parts = tcmod.split() if isinstance(tcmod, str) else []
+    if len(parts) >= 3 and parts[0] == "scale":
+        try:
+            return [float(parts[1]), float(parts[2])]
+        except ValueError:
+            pass
+    return [1.0, 1.0]
+
+
+def _find_vertex_blend_stages(stages):
+    """Returns (base_stage, blend_stage) for q3map2 terrain metashaders, blend_stage None otherwise."""
+    base_stage = next((s for s in stages if _is_textured_stage(s)), None)
+    if base_stage is None:
+        return None, None
+    for stage in stages:
+        if stage is base_stage or not _is_textured_stage(stage):
+            continue
+        if stage.get("alphagen", "").strip() != "vertex":
+            continue
+        blendfunc = stage.get("blendfunc", "")
+        if "src_alpha" not in blendfunc and blendfunc.strip() != "blend":
+            continue
+        return base_stage, stage
+    return base_stage, None
+
+
+def _write_vertex_blend_props(obj, suffix, stages):
+    base_stage, blend_stage = _find_vertex_blend_stages(stages)
+    if blend_stage is None:
+        return
+    obj["blend_texture" + suffix] = blend_stage["map"].split()[0]
+    obj["base_tc_scale" + suffix] = json.dumps(_tc_scale_of(base_stage))
+    obj["blend_tc_scale" + suffix] = json.dumps(_tc_scale_of(blend_stage))
+
+
+def _write_terrain_props(obj, suffix, shader_name, attributes, stages):
+    """is_terrain_N: q3map2 terrain/nonplanar surfaces (Unity: triplanar sampling against UV streaks on cliffs).
+    vertex_lit_N: base stage lit by baked vertex colors (rgbGen vertex/exactVertex, q3map_onlyvertexlighting)."""
+    is_terrain = (shader_name.startswith("textures/metashader/")
+                  or "q3map_nonplanar" in attributes
+                  or "q3map_terrain" in attributes)
+    if is_terrain:
+        obj["is_terrain" + suffix] = True
+    base_stage, _ = _find_vertex_blend_stages(stages)
+    rgbgen = base_stage.get("rgbgen", "").strip() if base_stage else ""
+    if rgbgen in ("vertex", "exactvertex") or "q3map_onlyvertexlighting" in attributes:
+        obj["vertex_lit" + suffix] = True
+    # tcMod scale of the base layer applies to every surface, not only blended terrain
+    if base_stage is not None and _tc_scale_of(base_stage) != [1.0, 1.0]:
+        obj["base_tc_scale" + suffix] = json.dumps(_tc_scale_of(base_stage))
+
+
+def _float_arg(stage, key, index=0):
+    try:
+        return float(stage[key].split()[index])
+    except (KeyError, IndexError, ValueError):
+        return None
+
+
+def _write_surface_sprite_props(obj, suffix, stages):
+    """surface_sprites_N: SoF2/JKA surfaceSprites stages (engine-scattered grass/foliage billboards).
+    surfaceSprites <vertical|oriented|effect|flattened> <width> <height> <density> <fadedist>"""
+    sprites = []
+    for stage in stages:
+        if "surfacesprites" not in stage or "map" not in stage:
+            continue
+        parts = stage["surfacesprites"].split()
+        if len(parts) < 5:
+            continue
+        try:
+            sprite = {
+                "texture": stage["map"].split()[0],
+                "type": parts[0],
+                "width": float(parts[1]),
+                "height": float(parts[2]),
+                "density": float(parts[3]),
+                "fadedist": float(parts[4]),
+            }
+        except ValueError:
+            continue
+        for key, name in (("ssfademax", "fademax"), ("ssfadescale", "fadescale"), ("sswind", "wind"),
+                          ("sswindidle", "windidle"), ("ssvertskew", "vertskew")):
+            value = _float_arg(stage, key)
+            if value is not None:
+                sprite[name] = value
+        if "ssvariance" in stage:
+            sprite["variance"] = [_float_arg(stage, "ssvariance", 0) or 0.0, _float_arg(stage, "ssvariance", 1) or 0.0]
+        if "sshangdown" in stage:
+            sprite["hangdown"] = True
+        if "ssfaceup" in stage:
+            sprite["faceup"] = True
+        sprites.append(sprite)
+    if sprites:
+        obj["surface_sprites" + suffix] = json.dumps(sprites)
+
+
+def _link_scaled_uv(nodes, links, uv_node, tex_node, tc_scale, location):
+    """UV -> (optional Mapping scale) -> image Vector, mirroring SoF2 tcMod scale."""
+    source = uv_node.outputs.get("UV")
+    if abs(tc_scale[0] - 1.0) > 1e-6 or abs(tc_scale[1] - 1.0) > 1e-6:
+        mapping = nodes.new(type="ShaderNodeMapping")
+        mapping.location = location
+        mapping.inputs["Scale"].default_value = (tc_scale[0], tc_scale[1], 1.0)
+        links.new(source, mapping.inputs["Vector"])
+        source = mapping.outputs["Vector"]
+    links.new(source, tex_node.inputs["Vector"])
 
 
 def prepare_textures_for_unity(VFS, import_settings, object_list, output_dir=None):
@@ -2132,14 +2268,43 @@ def prepare_textures_for_unity(VFS, import_settings, object_list, output_dir=Non
             tex_node = nodes.new(type="ShaderNodeTexImage")
             tex_node.location = (-200, 0)
             tex_node.image = albedo_img
-            links.new(tex_node.outputs.get("Color"), bsdf.inputs.get("Base Color"))
 
-            # Transparency guess: if albedo has alpha channel, wire it to Alpha
+            # Preview mirrors the Unity material: tcMod scale as UV mapping, terrain metashader
+            # second layer blended by vertex alpha (SoF2/Surface _VERTEXBLEND_ON).
+            base_stage, blend_stage = _find_vertex_blend_stages(stages)
+            uv_node = nodes.new(type="ShaderNodeUVMap")
+            uv_node.location = (-800, 0)
+            uv_node.uv_map = "UVMap"
+            _link_scaled_uv(nodes, links, uv_node, tex_node, _tc_scale_of(base_stage) if base_stage else [1.0, 1.0], (-500, 0))
+
+            color_output = tex_node.outputs.get("Color")
+            if blend_stage is not None:
+                blend_tex = blend_stage["map"].split()[0]
+                blend_img = bpy.data.images.get(blend_tex) or BlenderImage.load_file(blend_tex, VFS)
+                if blend_img is not None:
+                    blend_node = nodes.new(type="ShaderNodeTexImage")
+                    blend_node.location = (-200, -350)
+                    blend_node.image = blend_img
+                    _link_scaled_uv(nodes, links, uv_node, blend_node, _tc_scale_of(blend_stage), (-500, -350))
+                    vcol = nodes.new(type="ShaderNodeVertexColor")
+                    vcol.location = (-200, -650)
+                    vcol.layer_name = "Color"
+                    mix = nodes.new(type="ShaderNodeMix")
+                    mix.data_type = "RGBA"
+                    mix.location = (0, 0)
+                    links.new(vcol.outputs.get("Alpha"), mix.inputs.get("Factor"))
+                    links.new(tex_node.outputs.get("Color"), mix.inputs[6])
+                    links.new(blend_node.outputs.get("Color"), mix.inputs[7])
+                    color_output = mix.outputs[2]
+
+            links.new(color_output, bsdf.inputs.get("Base Color"))
+
+            # Transparency guess: if albedo has alpha channel, wire it to Alpha (not for blended terrain)
             try:
                 has_alpha = albedo_img.channels >= 4
             except Exception:
                 has_alpha = True
-            if has_alpha:
+            if has_alpha and blend_stage is None:
                 links.new(tex_node.outputs.get("Alpha"), bsdf.inputs.get("Alpha"))
                 mat.blend_method = "CLIP"
 

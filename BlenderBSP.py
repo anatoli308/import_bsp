@@ -18,6 +18,7 @@
 
 import bpy
 import bmesh
+import re
 import time
 
 from .idtech3lib.ID3VFS import Q3VFS
@@ -715,6 +716,59 @@ def create_object_type_collection(main_collection, object_type):
         type_collection = bpy.data.collections.new(name=col_name)
         main_collection.children.link(type_collection)
     return type_collection
+
+
+# SoF2 surfaceflags.h MATERIAL_* (low 5 bits of surfaceFlags); names match SoF2_data_per_surface.json keys
+SOF2_MATERIAL_NAMES = (
+    "none", "solidwood", "hollowwood", "solidmetal", "hollowmetal", "shortgrass", "longgrass",
+    "dirt", "sand", "gravel", "glass", "concrete", "marble", "water", "snow", "ice", "flesh",
+    "mud", "bpglass", "dryleaves", "greenleaves", "fabric", "canvas", "rock", "rubber",
+    "plastic", "tiles", "carpet", "plaster", "shatterglass", "armor", "computer",
+)
+SOF2_MATERIAL_MASK = 0x1F
+
+
+def _to_int32(value):
+    value &= 0xFFFFFFFF
+    return value - 0x100000000 if value >= 0x80000000 else value
+
+
+def apply_bsp_shader_flags(bsp_file, blender_objects):
+    """Writes the compiled shader lump flags per material slot as custom properties.
+
+    surface_flags_N / content_flags_N: raw ints (SURF_SLICK, SURF_NOMARKS, SURF_NOSTEPS,
+    SURF_NODAMAGE, CONTENTS_PLAYERCLIP, ...). material_id_N / surface_material_N: SoF2
+    MATERIAL_* from the low 5 bits of surfaceFlags (0 = none → not written).
+    """
+    flags_by_shader = {}
+    for shader in bsp_file.lumps["shaders"]:
+        name = shader.name.decode("latin-1")
+        flags_by_shader[name] = (int(shader.flags), int(shader.contents) & 0xFFFFFFFF)
+
+    for obj in blender_objects:
+        if obj is None or obj.type != "MESH":
+            continue
+        for slot_index, material_slot in enumerate(obj.material_slots):
+            if material_slot.material is None:
+                continue
+            mat_name = material_slot.material.name
+            flags = flags_by_shader.get(mat_name)
+            if flags is None:
+                base = mat_name.rsplit(".", 1)[0] if "." in mat_name else mat_name
+                flags = flags_by_shader.get(base)
+            if flags is None:
+                continue
+
+            surface_flags, content_flags = flags
+            suffix = "_{}".format(slot_index)
+            # Blender ID properties are C int32: CONTENTS_TRANSLUCENT (0x80000000) must wrap to signed
+            obj["surface_flags" + suffix] = _to_int32(surface_flags)
+            obj["content_flags" + suffix] = _to_int32(content_flags)
+
+            material_id = surface_flags & SOF2_MATERIAL_MASK
+            if material_id > 0 and material_id < len(SOF2_MATERIAL_NAMES):
+                obj["material_id" + suffix] = material_id
+                obj["surface_material" + suffix] = SOF2_MATERIAL_NAMES[material_id]
 
 
 def cleanup_bsp_mesh(mesh, merge_threshold=0.001):
@@ -1522,6 +1576,13 @@ def import_bsp_file(import_settings):
     QuakeShader.prepare_textures_for_unity(VFS, import_settings, blender_objects)
     logger.end_task()
 
+    # Unity preset: per-slot BSP shader lump flags (ground truth from q3map2, independent
+    # of .shader text parsing): surface_flags_N, content_flags_N, material_id_N, surface_material_N
+    if import_settings.preset == "UNITY":
+        logger.start_task("Apply BSP Shader Flags")
+        apply_bsp_shader_flags(bsp_file, blender_objects)
+        logger.end_task()
+
     # Unity preset: create collision geometry from compiled BSP faces
     if import_settings.preset == "UNITY":
         logger.start_task("Import Collision Geometry")
@@ -1540,13 +1601,21 @@ def import_bsp_file(import_settings):
         #
         # No overlap, no double collision.
 
+        # SoF2 surfaceflags.h (NOT Quake 3: SoF2 renumbered the low bits and has no SLIME)
         SURF_NODRAW = 0x00200000
         CONTENTS_SOLID      = 0x00000001
+        CONTENTS_LAVA       = 0x00000002
+        CONTENTS_WATER      = 0x00000004
+        CONTENTS_FOG        = 0x00000008
         CONTENTS_PLAYERCLIP = 0x00000010
         CONTENTS_SHOTCLIP   = 0x00000080
         SOLID_MASK = CONTENTS_SOLID | CONTENTS_PLAYERCLIP | CONTENTS_SHOTCLIP
+        # SoF2 MASK_WATER: non-solid liquid volumes (swimming), exported separately below
+        MASK_WATER = CONTENTS_WATER | CONTENTS_LAVA
 
         # 1) Compiled faces for all models (*0, *1, *2, ...)
+        #    Skip faces whose shader has no solid contents (water/fog/nonsolid sprites):
+        #    they are visible but must not block the player.
         bsp_surface_types = (
             Surface_Type.PLANAR,
             Surface_Type.TRISOUP,
@@ -1563,8 +1632,11 @@ def import_bsp_file(import_settings):
                 face_id = first_face + i
                 face = bsp_file.lumps["surfaces"][face_id]
 
-                shader_name = bsp_file.lumps["shaders"][face.texture].name.decode("latin-1")
+                face_shader = bsp_file.lumps["shaders"][face.texture]
+                shader_name = face_shader.name.decode("latin-1")
                 if shader_name.startswith("models/"):
+                    continue
+                if not (face_shader.contents & SOLID_MASK):
                     continue
 
                 surface_type = Surface_Type.bsp_value(face.type)
@@ -1605,6 +1677,25 @@ def import_bsp_file(import_settings):
             ladder_model.add_bsp_model_brushes(bsp_file, 0, import_settings)
             if ladder_model.current_index > 0:
                 bsp_models.append(ladder_model)
+
+        # 4) Raw brushes from *0: water volumes (SoF2 CONTENTS_WATER/LAVA).
+        #    One object per brush (*0_water_N) so Unity gets one convex swim volume
+        #    each instead of a merged AABB over all pools. nonsolid + no collider in Unity.
+        worldspawn_model = bsp_file.lumps["models"][0]
+        water_brush_count = 0
+        for i in range(worldspawn_model.n_brushes):
+            brush_id = worldspawn_model.brush + i
+            bsp_brush = bsp_file.lumps["brushes"][brush_id]
+            brush_shader = bsp_file.lumps["shaders"][bsp_brush.texture]
+            if not (brush_shader.contents & MASK_WATER):
+                continue
+            water_model = MODEL("*0_water_{}".format(water_brush_count))
+            water_model.init_bsp_brush_data(bsp_file)
+            water_model.uv_layers["UVMap"].make_unindexed_list()
+            water_model.add_bsp_brush(bsp_file, brush_id, import_settings)
+            if water_model.current_index > 0:
+                bsp_models.append(water_model)
+                water_brush_count += 1
 
         blender_meshes = create_meshes_from_models(bsp_models)
 
@@ -1669,10 +1760,14 @@ def import_bsp_file(import_settings):
             collision_collection.objects.link(ob)
 
             model_name = mesh_name
-            for model_suffix in ("_clip", "_ladder"):
-                if model_name.endswith(model_suffix):
-                    model_name = model_name[: -len(model_suffix)]
-                    break
+            water_match = re.match(r"^(\*\d+)_water_\d+$", model_name)
+            if water_match:
+                model_name = water_match.group(1)
+            else:
+                for model_suffix in ("_clip", "_ladder"):
+                    if model_name.endswith(model_suffix):
+                        model_name = model_name[: -len(model_suffix)]
+                        break
             source_entity = entities_by_model_name.get(model_name)
             if source_entity is not None:
                 # Same transform as the visible surfaces of that entity
