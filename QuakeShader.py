@@ -1879,11 +1879,19 @@ def build_quake_shaders(VFS, import_settings, object_list):
                                         )
                                     vg.add(verts, 1.0, "ADD")
                             break
+    slots_by_material = None
     for shader in shaders:
         if shader in shader_info:
             continue
+        texture_key = _implicit_texture_key(VFS, shader)
         for current_shader in shaders[shader]:
             current_shader.finish_shader(VFS, import_settings)
+            if texture_key is None or current_shader.is_system_shader or current_shader.is_fog:
+                continue
+            if slots_by_material is None:
+                slots_by_material = _index_material_slots(object_list)
+            for obj, slot_index in slots_by_material.get(current_shader.name, ()):
+                obj["mapped_texture_{}".format(slot_index)] = texture_key
 
     for object in object_list:
         vg = object.vertex_groups.get("Decals")
@@ -1894,6 +1902,29 @@ def build_quake_shaders(VFS, import_settings, object_list):
             modifier.name = "polygonOffset"
 
     return
+
+
+def _implicit_texture_key(VFS, shader_name):
+    """Q3 implicit shader: a material without a .shader entry is drawn with the image named like
+    the shader (JK2/JKA: most world textures). Returns that key without extension, None if no image exists."""
+    key = shader_name.replace("\\", "/")
+    for extension in BlenderImage.extensions:
+        if key + extension in VFS.index:
+            return key
+    return None
+
+
+def _index_material_slots(object_list):
+    """material name -> [(object, slot index)]; first matching slot per object, like the explicit shader path."""
+    slots = {}
+    for obj in object_list:
+        seen = set()
+        for slot_index, material_slot in enumerate(obj.material_slots):
+            if material_slot.name in seen:
+                continue
+            seen.add(material_slot.name)
+            slots.setdefault(material_slot.name, []).append((obj, slot_index))
+    return slots
 
 
 def _is_textured_stage(stage):
